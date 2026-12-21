@@ -132,22 +132,29 @@ public class ClientDeviceAuthorizer implements IAuthenticator, IAuthorizatorPoli
     }
 
     private boolean canDevicePerform(String client, String user, String operation, String resource) {
-        boolean canPerform = false;
         try {
             UserSessionPair sessionPair = getOrCreateSessionForClient(client, user);
             try {
-                canPerform = canDevicePerform(sessionPair.getSession(), operation, resource);
+                return canDevicePerform(sessionPair.getSession(), operation, resource);
+            } catch (InvalidSessionException e) {
+                // CDA no longer knows this session (e.g. it was evicted): drop it and retry once with a new one
+                LOG.atWarn().kv(SESSION_ID, sessionPair.getSession()).kv(CLIENT_ID, client)
+                    .log("Session ID is invalid. Re-authenticating client");
+                clientToSessionMap.remove(client, sessionPair);
+            }
+            sessionPair = getOrCreateSessionForClient(client, user);
+            try {
+                return canDevicePerform(sessionPair.getSession(), operation, resource);
             } catch (InvalidSessionException e) {
                 LOG.atError().kv(SESSION_ID, sessionPair.getSession()).log("Session ID is invalid");
-                // Remove session in Moquette since it's not in CDA
                 clientToSessionMap.remove(client, sessionPair);
-            } catch (AuthorizationException e) {
-                LOG.atError().kv(SESSION_ID, sessionPair.getSession()).cause(e).log("Authorization Exception");
             }
+        } catch (AuthorizationException e) {
+            LOG.atError().kv(CLIENT_ID, client).cause(e).log("Authorization Exception");
         } catch (AuthenticationException e) {
             LOG.atWarn().cause(e).kv(CLIENT_ID, client).log("Unable to re-authenticate client.");
         }
-        return canPerform;
+        return false;
     }
 
     private boolean canDevicePerform(String sessionId, String operation, String resource) throws
@@ -180,7 +187,15 @@ public class ClientDeviceAuthorizer implements IAuthenticator, IAuthorizatorPoli
 
         String sessionId = clientDevicesAuthService.getClientDeviceAuthToken(MQTT_CREDENTIAL, mqttCredentials);
         UserSessionPair sessionPair = new UserSessionPair(username, sessionId);
-        clientToSessionMap.put(clientId, sessionPair);
+        clientToSessionMap.compute(clientId, (k, v) -> {
+            if (v != null) {
+                // the client ID is already mapped to another certificate's session; close it rather than leak it
+                LOG.atWarn().kv(CLIENT_ID, clientId).kv("Previous auth session", v.getSession())
+                    .log("Duplicate client ID detected. Closing old auth session.");
+                clientDevicesAuthService.closeClientDeviceAuthSession(v.getSession());
+            }
+            return sessionPair;
+        });
         return sessionPair;
     }
 

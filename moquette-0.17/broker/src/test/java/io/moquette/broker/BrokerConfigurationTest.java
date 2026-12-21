@@ -35,6 +35,20 @@ public class BrokerConfigurationTest {
         assertFalse(brokerConfiguration.isReauthorizeSubscriptionsOnConnect());
         assertEquals(IMMEDIATE_BUFFER_FLUSH, brokerConfiguration.getBufferFlushMillis(), "Immediate flush by default");
         assertFalse(brokerConfiguration.isPeerCertificateAsUsername());
+        assertFalse(brokerConfiguration.isRejectUnauthorizedWill());
+    }
+
+    @Test
+    public void configureRejectUnauthorizedWill() {
+        Properties properties = new Properties();
+        properties.put(BrokerConstants.REJECT_UNAUTHORIZED_WILL, "true");
+        MemoryConfig config = new MemoryConfig(properties);
+        BrokerConfiguration brokerConfiguration = new BrokerConfiguration(config);
+        assertTrue(brokerConfiguration.isRejectUnauthorizedWill());
+        assertTrue(brokerConfiguration.isAllowAnonymous());
+        assertFalse(brokerConfiguration.isAllowZeroByteClientId());
+        assertFalse(brokerConfiguration.isReauthorizeSubscriptionsOnConnect());
+        assertFalse(brokerConfiguration.isPeerCertificateAsUsername());
     }
 
     @Test

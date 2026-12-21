@@ -198,9 +198,31 @@ class PostOffice {
         this.sessionRegistry = sessionRegistry;
     }
 
-    public void fireWill(Session.Will will) {
+    boolean canPublishWill(Topic topic, String username, String clientID) {
+        try {
+            return authorizator.canWrite(topic, username, clientID);
+        } catch (RuntimeException ex) {
+            // deny rather than propagate, so callers still clean up the connection
+            LOG.error("Failed to authorize will of MQTT client: {} on topic: {}", clientID, topic, ex);
+            return false;
+        }
+    }
+
+    public RoutingResults fireWill(Session.Will will, String clientID, String username) {
         // MQTT 3.1.2.8-17
-        publish2Subscribers(will.payload, new Topic(will.topic), will.qos);
+        final Topic topic = new Topic(will.topic);
+        if (!topic.isValid()) {
+            LOG.warn("MQTT client: {} has an invalid will topic: {}", clientID, topic);
+            ReferenceCountUtil.release(will.payload);
+            return RoutingResults.preroutingError();
+        }
+        if (!canPublishWill(topic, username, clientID)) {
+            LOG.warn("MQTT client: {} is not authorized to publish will on topic: {}. Check that the client device "
+                + "auth policy allows mqtt:publish on this topic", clientID, topic);
+            ReferenceCountUtil.release(will.payload);
+            return RoutingResults.preroutingError();
+        }
+        return publish2Subscribers(will.payload, topic, will.qos);
     }
 
     public void subscribeClientToTopics(MqttSubscribeMessage msg, String clientID, String username,
