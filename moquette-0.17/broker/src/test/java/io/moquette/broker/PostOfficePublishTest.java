@@ -15,6 +15,7 @@
  */
 package io.moquette.broker;
 
+import io.moquette.broker.security.IAuthorizatorPolicy;
 import io.moquette.broker.security.PermitAllAuthorizatorPolicy;
 import io.moquette.broker.subscriptions.CTrieSubscriptionDirectory;
 import io.moquette.broker.subscriptions.ISubscriptionsDirectory;
@@ -45,6 +46,9 @@ import static io.netty.handler.codec.mqtt.MqttQoS.EXACTLY_ONCE;
 import static java.util.Collections.singleton;
 import static java.util.Collections.singletonMap;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class PostOfficePublishTest {
 
@@ -401,6 +405,10 @@ public class PostOfficePublishTest {
     }
 
     private void verifyNoPublishIsReceived(EmbeddedChannel channel) {
+        // the test config uses NO_BUFFER_FLUSH, so a written publish only becomes readable after a flush
+        if (channel.isOpen()) {
+            channel.flushOutbound();
+        }
         final Object messageReceived = channel.readOutbound();
         assertNull(messageReceived, "Received an out message from processor while not expected");
     }
@@ -446,5 +454,89 @@ public class PostOfficePublishTest {
         assertEquals(1, msgs.size());
         RetainedMessage msg = msgs.get(0);
         assertEquals(ByteBufUtil.hexDump(expectedPayload), ByteBufUtil.hexDump(msg.getPayload()));
+    }
+
+    @Test
+    public void testFireWillPublishesWhenAuthorized() throws ExecutionException, InterruptedException, TimeoutException {
+        connection.processConnect(connectMessage).completableFuture().get();
+        ConnectionTestUtils.assertConnectAccepted(channel);
+        subscribe(AT_MOST_ONCE, NEWS_TOPIC, connection);
+
+        // allow only the exact will identity, so fireWill must pass the real topic, username and client ID
+        IAuthorizatorPolicy allowWillClientOnly = mock(IAuthorizatorPolicy.class);
+        when(allowWillClientOnly.canWrite(eq(new Topic(NEWS_TOPIC)), eq(TEST_USER), eq("WillClient"))).thenReturn(true);
+        final SessionEventLoopGroup loopsGroup = new SessionEventLoopGroup(ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, 1024);
+        PostOffice allowingPostOffice = new PostOffice(subscriptions, retainedRepository, sessionRegistry,
+            ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, new Authorizator(allowWillClientOnly), loopsGroup);
+
+        final ByteBuf payload = Unpooled.copiedBuffer("Goodbye", Charset.defaultCharset());
+        final Session.Will will = new Session.Will(NEWS_TOPIC, payload, AT_MOST_ONCE, false);
+
+        allowingPostOffice.fireWill(will, "WillClient", TEST_USER).completableFuture().get(5, TimeUnit.SECONDS);
+
+        ConnectionTestUtils.verifyReceivePublish(channel, NEWS_TOPIC, "Goodbye");
+        allowingPostOffice.terminate();
+    }
+
+    @Test
+    public void testFireWillDroppedWhenNotAuthorized() throws ExecutionException, InterruptedException, TimeoutException {
+        connection.processConnect(connectMessage).completableFuture().get();
+        ConnectionTestUtils.assertConnectAccepted(channel);
+        subscribe(AT_MOST_ONCE, NEWS_TOPIC, connection);
+
+        IAuthorizatorPolicy denyWrite = mock(IAuthorizatorPolicy.class);
+        when(denyWrite.canWrite(eq(new Topic(NEWS_TOPIC)), eq(TEST_USER), eq("WillClient"))).thenReturn(false);
+        final SessionEventLoopGroup loopsGroup = new SessionEventLoopGroup(ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, 1024);
+        PostOffice denyingPostOffice = new PostOffice(subscriptions, retainedRepository, sessionRegistry,
+            ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, new Authorizator(denyWrite), loopsGroup);
+
+        final ByteBuf payload = Unpooled.copiedBuffer("Goodbye", Charset.defaultCharset());
+        final Session.Will will = new Session.Will(NEWS_TOPIC, payload, AT_MOST_ONCE, false);
+
+        denyingPostOffice.fireWill(will, "WillClient", TEST_USER).completableFuture().get(5, TimeUnit.SECONDS);
+
+        verifyNoPublishIsReceived(channel);
+        assertEquals(0, payload.refCnt(), "Denied will payload must be released");
+        denyingPostOffice.terminate();
+    }
+
+    @Test
+    public void testFireWillDroppedWhenAuthorizerThrows() throws ExecutionException, InterruptedException, TimeoutException {
+        connection.processConnect(connectMessage).completableFuture().get();
+        ConnectionTestUtils.assertConnectAccepted(channel);
+        subscribe(AT_MOST_ONCE, NEWS_TOPIC, connection);
+
+        IAuthorizatorPolicy throwingWrite = mock(IAuthorizatorPolicy.class);
+        when(throwingWrite.canWrite(eq(new Topic(NEWS_TOPIC)), eq(TEST_USER), eq("WillClient")))
+            .thenThrow(new IllegalArgumentException("Certificate PEM is empty"));
+        final SessionEventLoopGroup loopsGroup = new SessionEventLoopGroup(ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, 1024);
+        PostOffice throwingPostOffice = new PostOffice(subscriptions, retainedRepository, sessionRegistry,
+            ConnectionTestUtils.NO_OBSERVERS_INTERCEPTOR, new Authorizator(throwingWrite), loopsGroup);
+
+        final ByteBuf payload = Unpooled.copiedBuffer("Goodbye", Charset.defaultCharset());
+        final Session.Will will = new Session.Will(NEWS_TOPIC, payload, AT_MOST_ONCE, false);
+
+        // an authorizer failure must be treated as a deny, not propagated to the caller
+        throwingPostOffice.fireWill(will, "WillClient", TEST_USER).completableFuture().get(5, TimeUnit.SECONDS);
+
+        verifyNoPublishIsReceived(channel);
+        assertEquals(0, payload.refCnt(), "Will payload must be released when authorization fails");
+        throwingPostOffice.terminate();
+    }
+
+    @Test
+    public void testFireWillDroppedWhenTopicInvalid() throws ExecutionException, InterruptedException, TimeoutException {
+        connection.processConnect(connectMessage).completableFuture().get();
+        ConnectionTestUtils.assertConnectAccepted(channel);
+        subscribe(AT_MOST_ONCE, NEWS_TOPIC, connection);
+
+        // permitAll authorizer: the drop is driven by the malformed topic, not by canWrite
+        final ByteBuf payload = Unpooled.copiedBuffer("Goodbye", Charset.defaultCharset());
+        final Session.Will will = new Session.Will("a/#/b", payload, AT_MOST_ONCE, false);
+
+        sut.fireWill(will, "WillClient", TEST_USER).completableFuture().get(5, TimeUnit.SECONDS);
+
+        verifyNoPublishIsReceived(channel);
+        assertEquals(0, payload.refCnt(), "Invalid-topic will payload must be released");
     }
 }

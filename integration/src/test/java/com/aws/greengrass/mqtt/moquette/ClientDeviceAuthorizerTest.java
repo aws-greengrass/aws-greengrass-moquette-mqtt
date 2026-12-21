@@ -13,6 +13,7 @@ import com.aws.greengrass.clientdevices.auth.exception.InvalidSessionException;
 import com.aws.greengrass.testcommons.testutilities.GGExtension;
 import com.aws.greengrass.testcommons.testutilities.GGServiceTestUtil;
 import io.moquette.broker.subscriptions.Topic;
+import io.moquette.interception.messages.InterceptConnectionLostMessage;
 import io.moquette.interception.messages.InterceptDisconnectMessage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -80,6 +81,13 @@ public class ClientDeviceAuthorizerTest extends GGServiceTestUtil {
         configurePublishResponse(DEFAULT_SESSION, DEFAULT_TOPIC, doAllow);
     }
 
+    void configurePublishResponseInvalidSession(String session, String topic) throws AuthorizationException {
+        AuthorizationRequest authorizationRequest = AuthorizationRequest.builder().sessionId(session)
+            .operation("mqtt:publish").resource("mqtt:topic:" + topic).build();
+        when(mockClientDevicesAuthService.authorizeClientDeviceAction(authorizationRequest))
+            .thenThrow(new InvalidSessionException(String.format("Invalid session ID (%s)", session)));
+    }
+
     void configureSubscribeResponse(String session, String topic, boolean doAllow) throws AuthorizationException {
         configureAuthResponse(session, "mqtt:subscribe", "mqtt:topicfilter:" + topic, doAllow);
     }
@@ -121,6 +129,7 @@ public class ClientDeviceAuthorizerTest extends GGServiceTestUtil {
         when(mockClientDevicesAuthService.getClientDeviceAuthToken(anyString(), anyMap())).thenReturn("SESSION2");
         configureConnectResponse("SESSION2", DEFAULT_CLIENT, true);
         assertThat(authorizer.checkValid(DEFAULT_CLIENT, USERNAME2, DEFAULT_PASSWORD), is(true));
+        verify(mockClientDevicesAuthService).closeClientDeviceAuthSession("SESSION1");
         assertThat(authorizer.getSessionForClient(DEFAULT_CLIENT, USERNAME1), is(nullValue()));
         ClientDeviceAuthorizer.UserSessionPair pair2 = authorizer.getSessionForClient(DEFAULT_CLIENT, USERNAME2);
         assertThat(pair2.getSession(), is("SESSION2"));
@@ -240,6 +249,40 @@ public class ClientDeviceAuthorizerTest extends GGServiceTestUtil {
     }
 
     @Test
+    void GIVEN_clientIdTakenOverByOtherCert_WHEN_oldCertPublishesWillAndBothDisconnect_THEN_noSessionLeaks()
+        throws AuthenticationException, AuthorizationException {
+        final String certA = "PeerCertA";
+        final String certB = "PeerCertB";
+        ClientDeviceAuthorizer authorizer = new ClientDeviceAuthorizer(mockClientDevicesAuthService);
+        ClientDeviceAuthorizer.ConnectionTerminationListener listener = authorizer.new ConnectionTerminationListener();
+
+        when(mockClientDevicesAuthService.getClientDeviceAuthToken(anyString(), anyMap()))
+            .thenReturn("SESSION_A", "SESSION_B", "SESSION_A2", "SESSION_B2");
+        configureConnectResponse("SESSION_A", DEFAULT_CLIENT, true);
+        configureConnectResponse("SESSION_B", DEFAULT_CLIENT, true);
+        configurePublishResponse("SESSION_A2", DEFAULT_TOPIC, true);
+        configurePublishResponse("SESSION_B2", DEFAULT_TOPIC, true);
+
+        // A connects, then B takes over the client ID with another certificate
+        assertThat(authorizer.checkValid(DEFAULT_CLIENT, certA, DEFAULT_PASSWORD), is(true));
+        assertThat(authorizer.checkValid(DEFAULT_CLIENT, certB, DEFAULT_PASSWORD), is(true));
+        verify(mockClientDevicesAuthService).closeClientDeviceAuthSession("SESSION_A");
+
+        // A is kicked: its will is authorized with A's certificate, then its connection-lost is dispatched
+        assertThat(authorizer.canWrite(Topic.asTopic(DEFAULT_TOPIC), certA, DEFAULT_CLIENT), is(true));
+        verify(mockClientDevicesAuthService).closeClientDeviceAuthSession("SESSION_B");
+        listener.onConnectionLost(new InterceptConnectionLostMessage(DEFAULT_CLIENT, certA));
+        verify(mockClientDevicesAuthService).closeClientDeviceAuthSession("SESSION_A2");
+
+        // B keeps working with a new session, and disconnecting closes it: nothing is left open
+        assertThat(authorizer.canWrite(Topic.asTopic(DEFAULT_TOPIC), certB, DEFAULT_CLIENT), is(true));
+        listener.onConnectionLost(new InterceptConnectionLostMessage(DEFAULT_CLIENT, certB));
+        verify(mockClientDevicesAuthService).closeClientDeviceAuthSession("SESSION_B2");
+        assertThat(authorizer.getSessionForClient(DEFAULT_CLIENT, certB), nullValue());
+        verify(mockClientDevicesAuthService, times(4)).closeClientDeviceAuthSession(anyString());
+    }
+
+    @Test
     void GIVEN_authorizedClient_WHEN_onDisconnect_THEN_closeAuthSession() throws AuthenticationException,
         AuthorizationException {
         ClientDeviceAuthorizer authorizer = new ClientDeviceAuthorizer(mockClientDevicesAuthService);
@@ -269,6 +312,48 @@ public class ClientDeviceAuthorizerTest extends GGServiceTestUtil {
         assertThat(authorizer.checkValid(DEFAULT_CLIENT, DEFAULT_PEER_CERT, DEFAULT_PASSWORD), is(true));
         assertThat(authorizer.canRead(Topic.asTopic(DEFAULT_TOPIC), DEFAULT_PEER_CERT, DEFAULT_CLIENT), is(true));
         assertThat(authorizer.canWrite(Topic.asTopic(DEFAULT_TOPIC), DEFAULT_PEER_CERT, DEFAULT_CLIENT), is(true));
+    }
+
+    @Test
+    void GIVEN_sessionInvalidatedAfterConnect_WHEN_canWrite_THEN_retriesWithNewSession(ExtensionContext context)
+        throws AuthenticationException, AuthorizationException {
+        ignoreExceptionOfType(context, InvalidSessionException.class);
+        ClientDeviceAuthorizer authorizer = new ClientDeviceAuthorizer(mockClientDevicesAuthService);
+        String newSession = "NEW_SESSION_ID";
+
+        when(mockClientDevicesAuthService.getClientDeviceAuthToken(anyString(), anyMap()))
+            .thenReturn(DEFAULT_SESSION, newSession);
+        configureConnectResponse(true);
+        assertThat(authorizer.checkValid(DEFAULT_CLIENT, DEFAULT_PEER_CERT, DEFAULT_PASSWORD), is(true));
+
+        // CDA no longer knows the session (e.g. it was evicted): a single publish, such as a will, must still be
+        // authorized with a new session instead of being dropped
+        configurePublishResponseInvalidSession(DEFAULT_SESSION, DEFAULT_TOPIC);
+        configurePublishResponse(newSession, DEFAULT_TOPIC, true);
+
+        assertThat(authorizer.canWrite(Topic.asTopic(DEFAULT_TOPIC), DEFAULT_PEER_CERT, DEFAULT_CLIENT), is(true));
+        assertThat(authorizer.getSessionForClient(DEFAULT_CLIENT, DEFAULT_PEER_CERT).getSession(), is(newSession));
+        verify(mockClientDevicesAuthService, times(2)).getClientDeviceAuthToken(anyString(), anyMap());
+    }
+
+    @Test
+    void GIVEN_newSessionAlsoInvalid_WHEN_canWrite_THEN_returnsFalseAfterOneRetry(ExtensionContext context)
+        throws AuthenticationException, AuthorizationException {
+        ignoreExceptionOfType(context, InvalidSessionException.class);
+        ClientDeviceAuthorizer authorizer = new ClientDeviceAuthorizer(mockClientDevicesAuthService);
+        String newSession = "NEW_SESSION_ID";
+
+        when(mockClientDevicesAuthService.getClientDeviceAuthToken(anyString(), anyMap()))
+            .thenReturn(DEFAULT_SESSION, newSession);
+        configureConnectResponse(true);
+        assertThat(authorizer.checkValid(DEFAULT_CLIENT, DEFAULT_PEER_CERT, DEFAULT_PASSWORD), is(true));
+
+        configurePublishResponseInvalidSession(DEFAULT_SESSION, DEFAULT_TOPIC);
+        configurePublishResponseInvalidSession(newSession, DEFAULT_TOPIC);
+
+        assertThat(authorizer.canWrite(Topic.asTopic(DEFAULT_TOPIC), DEFAULT_PEER_CERT, DEFAULT_CLIENT), is(false));
+        assertThat(authorizer.getSessionForClient(DEFAULT_CLIENT, DEFAULT_PEER_CERT), nullValue());
+        verify(mockClientDevicesAuthService, times(2)).getClientDeviceAuthToken(anyString(), anyMap());
     }
 
     @Test
